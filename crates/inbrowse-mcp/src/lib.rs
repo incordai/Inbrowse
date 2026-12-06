@@ -167,6 +167,38 @@ impl BrowserState {
         }
     }
 
+    /// Live server health snapshot for `GET /health` on the HTTP REST API.
+    pub(crate) fn health_snapshot(&self) -> Value {
+        let active_url = self
+            .active_tab
+            .as_ref()
+            .and_then(|id| self.tabs.get(id))
+            .map(|page| page.url_string())
+            .filter(|url| !url.is_empty());
+        let mut features: Vec<&'static str> = Vec::new();
+        #[cfg(feature = "render")]
+        features.push("render");
+        #[cfg(feature = "extract")]
+        features.push("extract");
+        #[cfg(feature = "social")]
+        features.push("social");
+        #[cfg(feature = "media")]
+        features.push("media");
+        #[cfg(feature = "ocr")]
+        features.push("ocr");
+        #[cfg(feature = "stealth")]
+        features.push("stealth");
+        json!({
+            "ok": true,
+            "service": "inbrowse",
+            "version": env!("INBROWSE_BUILD_VERSION"),
+            "tabs": self.tabs.len(),
+            "active_tab": self.active_tab,
+            "active_url": active_url,
+            "features": features,
+        })
+    }
+
     /// Close every tab and drop the state that names its elements. The
     /// browser context stays, so the next page has the same cookies.
     fn close_all_tabs(&mut self) {
@@ -380,6 +412,112 @@ pub(crate) async fn dispatch(
     // not idle.
     state.last_request = tokio::time::Instant::now();
     response
+}
+
+/// Full tool catalog for `GET /v1/tools` (identical to MCP `tools/list`).
+pub(crate) fn tools_catalog() -> Vec<Value> {
+    handle_tools_list(Value::Null)
+        .result
+        .and_then(|mut r| r.get_mut("tools").map(Value::take))
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// Execute a single tool for the REST HTTP API (`/v1/tools/{name}`, `/v1/call`,
+/// and `/v1/...` shorthand endpoints) via [`dispatch`] so idle-close accounting,
+/// feature gates, and page lifecycle match MCP exactly.
+pub(crate) async fn call_tool_rest(
+    name: &str,
+    args: &Value,
+    state: &mut BrowserState,
+) -> (u16, Value) {
+    let params = json!({
+        "name": name,
+        "arguments": args,
+    });
+    let rpc = dispatch("tools/call", Value::Null, &params, state).await;
+
+    if let Some(err) = rpc.error {
+        return (
+            400,
+            json!({
+                "ok": false,
+                "tool": name,
+                "error": err.message,
+            }),
+        );
+    }
+
+    let result = rpc.result.unwrap_or(Value::Null);
+    let content = result
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let first_text = content
+        .iter()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        .and_then(|item| item.get("text").and_then(Value::as_str))
+        .map(str::to_string);
+
+    if is_error {
+        let raw_err = first_text.unwrap_or_else(|| "Tool execution failed".to_string());
+        let cleaned = raw_err
+            .strip_prefix("Error: ")
+            .unwrap_or(raw_err.as_str())
+            .to_string();
+        let status = if cleaned.starts_with("Unknown tool:") {
+            404
+        } else {
+            400
+        };
+        return (
+            status,
+            json!({
+                "ok": false,
+                "tool": name,
+                "error": cleaned,
+                "content": content,
+            }),
+        );
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("ok".into(), Value::Bool(true));
+    payload.insert("tool".into(), Value::String(name.to_string()));
+    if let Some(ref text) = first_text {
+        payload.insert("text".into(), Value::String(text.clone()));
+        // When a tool returns structured JSON (or NDJSON, e.g. browser_links /
+        // browser_get_cookies) inside its text item, also surface the parsed
+        // value as `data` so REST callers need not double-parse JSON strings.
+        let trimmed = text.trim();
+        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                payload.insert("data".into(), parsed);
+            } else if trimmed.contains('\n') {
+                let items: Result<Vec<Value>, _> = trimmed
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(serde_json::from_str::<Value>)
+                    .collect();
+                if let Ok(items) = items {
+                    if !items.is_empty() {
+                        payload.insert("data".into(), Value::Array(items));
+                    }
+                }
+            }
+        }
+    }
+    payload.insert("content".into(), Value::Array(content));
+    (200, Value::Object(payload))
 }
 
 /// "5 minutes", "1 minute", "90 seconds", "500 milliseconds": the idle time

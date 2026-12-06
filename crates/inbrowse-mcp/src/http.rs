@@ -7,13 +7,17 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::time::Duration;
 
-use crate::{dispatch, BrowserState};
+use crate::{call_tool_rest, dispatch, tools_catalog, BrowserState};
 
-/// Hard cap on a single MCP request body. The client-supplied `Content-Length`
+/// Default loopback port for `inbrowse api` (aligns with Incord's local service
+/// ports: `:9180` Inmem, `:9185` Insi, `:9186` Inagent, `:9187` Inbrowse).
+pub const DEFAULT_API_PORT: u16 = 9187;
+
+/// Hard cap on a single HTTP request body. The client-supplied `Content-Length`
 /// is used to pre-size the read buffer; without a ceiling a request advertising
 /// e.g. `Content-Length: 4294967296` makes the server allocate and zero-fill
 /// that many bytes before reading any body — an unauthenticated OOM/DoS. One
-/// MiB is far above any real JSON-RPC tool call.
+/// MiB is far above any real JSON-RPC or REST tool call.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -25,12 +29,14 @@ const MAX_PENDING_REQUESTS: usize = 32;
 
 /// Maximum time allowed to receive one complete HTTP request (request line,
 /// headers, and body). The deadline is shared across all reads so a client
-/// cannot keep the sequential MCP server occupied by slowly dribbling data.
+/// cannot keep the sequential server occupied by slowly dribbling data.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum RequestBody {
     NotRead,
     MissingLength,
+    InvalidLength,
+    UnsupportedTransferEncoding,
     TooLarge,
     Read(Vec<u8>),
 }
@@ -43,6 +49,7 @@ struct HttpRequest {
     origin: Option<String>,
     authorized: bool,
     content_type_is_json: bool,
+    content_length: Option<usize>,
     body: RequestBody,
 }
 
@@ -52,17 +59,199 @@ enum RequestRead {
     Request(HttpRequest),
 }
 
+enum PendingOp {
+    Mcp(Vec<u8>),
+    Health,
+    ToolsList,
+    RestTool { tool: String, args: Value },
+}
+
 struct PendingRequest {
-    body: Vec<u8>,
-    reply: oneshot::Sender<Value>,
+    op: PendingOp,
+    reply: oneshot::Sender<(u16, Value)>,
+}
+
+/// Matched HTTP route.
+#[derive(Debug, PartialEq, Eq)]
+enum Route<'a> {
+    Mcp,
+    Health,
+    ToolsList,
+    GenericCall,
+    ToolCall(&'a str),
+}
+
+fn split_path_query(raw_path: &str) -> (&str, Option<&str>) {
+    match raw_path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_path, None),
+    }
+}
+
+/// Map a normalized route path (without query string) to a known route.
+fn match_route<'a>(method: &str, route_path: &'a str) -> Option<Route<'a>> {
+    let trimmed = route_path.trim_end_matches('/');
+    let path = if trimmed.is_empty() { "/" } else { trimmed };
+
+    if path == "/mcp" {
+        return Some(Route::Mcp);
+    }
+    if path == "/health" {
+        return Some(Route::Health);
+    }
+    if path == "/v1/tools" {
+        return Some(Route::ToolsList);
+    }
+    if path == "/v1/call" {
+        return Some(Route::GenericCall);
+    }
+    if let Some(name) = path.strip_prefix("/v1/tools/") {
+        if !name.is_empty() && !name.contains('/') {
+            return matches!(method, "POST" | "OPTIONS").then_some(Route::ToolCall(name));
+        }
+        return None;
+    }
+
+    // REST shorthands over the exact same tool engine as `/v1/tools/{name}`.
+    let tool = match (method, path) {
+        ("POST" | "OPTIONS", "/v1/navigate") => "browser_navigate",
+        ("GET" | "POST" | "OPTIONS", "/v1/snapshot") => "browser_snapshot",
+        ("GET" | "POST" | "OPTIONS", "/v1/markdown") => "browser_markdown",
+        ("GET" | "POST" | "OPTIONS", "/v1/links") => "browser_links",
+        ("GET" | "POST" | "OPTIONS", "/v1/elements") => "browser_interactive_elements",
+        ("POST" | "OPTIONS", "/v1/click") => "browser_click",
+        ("POST" | "OPTIONS", "/v1/fill") => "browser_fill",
+        ("POST" | "OPTIONS", "/v1/fill-form") => "browser_fill_form",
+        ("GET" | "POST" | "OPTIONS", "/v1/forms") => "browser_detect_forms",
+        ("POST" | "OPTIONS", "/v1/type") => "browser_type",
+        ("POST" | "OPTIONS", "/v1/press-key") => "browser_press_key",
+        ("POST" | "OPTIONS", "/v1/select") => "browser_select_option",
+        ("POST" | "OPTIONS", "/v1/scroll") => "browser_scroll",
+        ("POST" | "OPTIONS", "/v1/evaluate") => "browser_evaluate",
+        ("POST" | "OPTIONS", "/v1/wait") => "browser_wait_for",
+        ("POST" | "OPTIONS", "/v1/wait-text") => "browser_wait_for_text",
+        ("POST" | "OPTIONS", "/v1/wait-function") => "browser_wait_for_function",
+        ("POST" | "OPTIONS", "/v1/search") => "browser_search",
+        ("POST" | "OPTIONS", "/v1/extract-dom") => "browser_extract",
+        ("POST" | "OPTIONS", "/v1/back") => "browser_back",
+        ("POST" | "OPTIONS", "/v1/forward") => "browser_forward",
+        ("POST" | "OPTIONS", "/v1/reload") => "browser_reload",
+        ("POST" | "OPTIONS", "/v1/close") => "browser_close",
+        ("GET" | "OPTIONS", "/v1/network") => "browser_network_requests",
+        ("GET" | "OPTIONS", "/v1/console") => "browser_console_messages",
+        ("GET" | "OPTIONS", "/v1/tabs") => "browser_tab_list",
+        ("POST", "/v1/tabs") => "browser_tab_new",
+        ("POST" | "OPTIONS", "/v1/tabs/switch") => "browser_tab_switch",
+        ("POST" | "OPTIONS", "/v1/tabs/close") => "browser_tab_close",
+        ("GET" | "OPTIONS", "/v1/cookies") => "browser_get_cookies",
+        ("POST", "/v1/cookies") => "browser_set_cookie",
+        ("DELETE", "/v1/cookies") => "browser_clear_cookies",
+        ("GET" | "OPTIONS", "/v1/storage") => "browser_storage_state",
+        ("POST", "/v1/storage") => "browser_set_storage_state",
+        ("POST" | "OPTIONS", "/v1/screenshot") => "browser_screenshot",
+        ("POST" | "OPTIONS", "/v1/pdf") => "browser_pdf",
+        ("POST" | "OPTIONS", "/v1/extract") => "document_extract",
+        ("POST" | "OPTIONS", "/v1/social/search") => "social_search",
+        ("POST" | "OPTIONS", "/v1/social/thread") => "social_thread",
+        ("POST" | "OPTIONS", "/v1/ocr") => "image_ocr",
+        ("POST" | "OPTIONS", "/v1/media") => "media_extract",
+        _ => return None,
+    };
+    Some(Route::ToolCall(tool))
+}
+
+/// Whether a path exists under some HTTP method (used to return 405 Method Not
+/// Allowed instead of 404 Not Found when a known path is called with the wrong
+/// verb).
+fn path_exists_any_method(route_path: &str) -> bool {
+    ["GET", "POST", "DELETE"]
+        .into_iter()
+        .any(|m| match_route(m, route_path).is_some())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Convert a URL query string into a JSON object for `GET` REST endpoints
+/// (e.g. `GET /v1/markdown?max_chars=8000&selector=main`).
+fn query_to_json_args(query: Option<&str>) -> Value {
+    let mut map = serde_json::Map::new();
+    let Some(query) = query else {
+        return Value::Object(map);
+    };
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(pair), String::new()),
+        };
+        if k.is_empty() {
+            continue;
+        }
+        let value = match k.as_str() {
+            "max_chars" | "limit" | "timeout" | "days" | "comments" => v
+                .parse::<u64>()
+                .map(Value::from)
+                .unwrap_or(Value::String(v)),
+            "internal_only" | "include_links" | "full" | "interactive_only" => match v.as_str() {
+                "true" | "1" => Value::Bool(true),
+                "false" | "0" => Value::Bool(false),
+                _ => Value::String(v),
+            },
+            _ => Value::String(v),
+        };
+        map.insert(k, value);
+    }
+    Value::Object(map)
 }
 
 fn token_from_env() -> Result<Option<String>> {
-    let token = std::env::var("INBROWSE_MCP_TOKEN")
+    let token = std::env::var("INBROWSE_API_TOKEN")
         .ok()
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("INBROWSE_MCP_TOKEN")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
     if token.as_ref().is_some_and(|value| value.len() < 32) {
-        anyhow::bail!("INBROWSE_MCP_TOKEN must be at least 32 bytes");
+        anyhow::bail!("INBROWSE_API_TOKEN / INBROWSE_MCP_TOKEN must be at least 32 bytes");
     }
     Ok(token)
 }
@@ -138,6 +327,10 @@ async fn read_request(
     let path = parts[1].to_string();
 
     let mut content_length: Option<usize> = None;
+    let mut seen_content_length = false;
+    let mut invalid_content_length = false;
+    let mut too_large_content_length = false;
+    let mut has_transfer_encoding = false;
     let mut accept_sse = false;
     let mut keep_alive = false;
     let mut origin: Option<String> = None;
@@ -158,8 +351,21 @@ async fn read_request(
             break;
         }
         let lower = trimmed.to_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length: ") {
-            content_length = v.trim().parse().ok();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            let raw = v.trim();
+            if seen_content_length || raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                invalid_content_length = true;
+            } else {
+                seen_content_length = true;
+                match raw.parse::<u128>() {
+                    Ok(len) if len > MAX_BODY_BYTES as u128 => too_large_content_length = true,
+                    Ok(len) => content_length = Some(len as usize),
+                    Err(_) => too_large_content_length = true,
+                }
+            }
+        }
+        if lower.starts_with("transfer-encoding:") {
+            has_transfer_encoding = true;
         }
         if lower.starts_with("origin:") {
             if let Some(idx) = trimmed.find(':') {
@@ -180,29 +386,49 @@ async fn read_request(
         if lower.contains("text/event-stream") {
             accept_sse = true;
         }
-        if lower.starts_with("connection: ") && lower.contains("keep-alive") {
+        if lower.starts_with("connection:") && lower.contains("keep-alive") {
             keep_alive = true;
         }
     }
 
-    // Only consume a body for a POST that can reach the MCP route. Invalid
-    // paths and forbidden origins retain the existing early-response behavior.
+    let (route_path, _) = split_path_query(&path);
+    let route = match_route(&method, route_path);
     let authorized = bearer_authorized(authorization.as_deref(), auth_token);
-    let body = if method == "POST"
-        && path == "/mcp"
-        && origin_allowed(origin.as_deref(), allowed_origins)
-        && authorized
-        && content_type_is_json
-    {
-        match content_length {
-            None => RequestBody::MissingLength,
-            // Reject the client-supplied size before allocating the body.
-            Some(len) if len > MAX_BODY_BYTES => RequestBody::TooLarge,
-            Some(len) => {
-                let mut body = vec![0u8; len];
-                reader.read_exact(&mut body).await?;
-                RequestBody::Read(body)
-            }
+    let origin_ok = origin_allowed(origin.as_deref(), allowed_origins);
+
+    // Only consume a body for a POST that can reach a valid MCP or REST route.
+    // Invalid paths, forbidden origins, and unauthenticated requests keep early
+    // rejection before reading or allocating any body.
+    let body = if !origin_ok || !authorized || route.is_none() {
+        RequestBody::NotRead
+    } else if has_transfer_encoding {
+        RequestBody::UnsupportedTransferEncoding
+    } else if invalid_content_length {
+        RequestBody::InvalidLength
+    } else if too_large_content_length {
+        RequestBody::TooLarge
+    } else if method == "POST" {
+        match route {
+            Some(Route::Mcp) if content_type_is_json => match content_length {
+                None => RequestBody::MissingLength,
+                Some(len) if len > MAX_BODY_BYTES => RequestBody::TooLarge,
+                Some(len) => {
+                    let mut body = vec![0u8; len];
+                    reader.read_exact(&mut body).await?;
+                    RequestBody::Read(body)
+                }
+            },
+            Some(Route::GenericCall | Route::ToolCall(_)) => match content_length {
+                None | Some(0) => RequestBody::Read(Vec::new()),
+                Some(len) if len > MAX_BODY_BYTES => RequestBody::TooLarge,
+                Some(len) if content_type_is_json => {
+                    let mut body = vec![0u8; len];
+                    reader.read_exact(&mut body).await?;
+                    RequestBody::Read(body)
+                }
+                Some(_) => RequestBody::NotRead,
+            },
+            _ => RequestBody::NotRead,
         }
     } else {
         RequestBody::NotRead
@@ -216,6 +442,7 @@ async fn read_request(
         origin,
         authorized,
         content_type_is_json,
+        content_length,
         body,
     }))
 }
@@ -231,20 +458,26 @@ async fn read_request_with_timeout(
         .map_err(|_| anyhow::anyhow!("request read timed out"))?
 }
 
-/// Origin allowlist for browser callers, read from `INBROWSE_MCP_ALLOWED_ORIGINS`
-/// (comma-separated). Unset/empty refuses browser callers; native clients do
-/// not send Origin and remain unaffected.
+/// Origin allowlist for browser callers, read from `INBROWSE_API_ALLOWED_ORIGINS`
+/// (falling back to `INBROWSE_MCP_ALLOWED_ORIGINS`, comma-separated).
+/// Unset/empty refuses browser callers; native clients do not send Origin and
+/// remain unaffected.
 fn allowed_origins_env() -> Option<String> {
-    std::env::var("INBROWSE_MCP_ALLOWED_ORIGINS")
+    std::env::var("INBROWSE_API_ALLOWED_ORIGINS")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("INBROWSE_MCP_ALLOWED_ORIGINS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
 }
 
 /// Whether a request's `Origin` is permitted. A request with no `Origin`
-/// (native, non-browser MCP clients) is always allowed — the same-origin
+/// (native, non-browser HTTP/MCP clients) is always allowed — the same-origin
 /// policy only constrains browser callers. When an allowlist is configured, a
 /// browser `Origin` must match one of its entries (case-insensitive); this
-/// stops a malicious local web page from driving the loopback MCP port.
+/// stops a malicious local web page from driving the loopback port.
 fn origin_allowed(origin: Option<&str>, allowlist: Option<&str>) -> bool {
     match origin {
         None => true,
@@ -271,10 +504,14 @@ fn cors_header(origin: Option<&str>, allowlist: Option<&str>) -> String {
     }
 }
 
-/// MCP Streamable HTTP transport (POST /mcp → JSON response). Pages open and
-/// close for idleness as on stdio ([`crate::run`]). `allow_file_access` lets
-/// page tools open `file://` URLs, so any client that can reach the server can
-/// read this machine's files: enable it only on a trusted network.
+/// HTTP server serving both the native REST API (`GET /health`, `GET /v1/tools`,
+/// `POST /v1/tools/{name}`, `POST /v1/call`, and `/v1/...` shorthand endpoints)
+/// and MCP Streamable HTTP (`POST /mcp`).
+///
+/// Pages open and close for idleness as on stdio ([`crate::run`]).
+/// `allow_file_access` lets page tools open `file://` URLs, so any client that
+/// can reach the server can read this machine's files: enable it only on a
+/// trusted network.
 pub async fn run(
     host: String,
     port: u16,
@@ -288,13 +525,17 @@ pub async fn run(
     let auth_token = token_from_env()?;
     if !addr.ip().is_loopback() && auth_token.is_none() {
         anyhow::bail!(
-            "refusing to expose MCP without authentication; set INBROWSE_MCP_TOKEN to at least 32 bytes"
+            "refusing to expose HTTP API / MCP without authentication; set INBROWSE_API_TOKEN (or INBROWSE_MCP_TOKEN) to at least 32 bytes"
         );
     }
     let listener = TcpListener::bind(&addr).await?;
-    tracing::info!("MCP HTTP server on http://{}:{}/mcp", host, port);
+    tracing::info!(
+        "Inbrowse HTTP server on http://{}:{} (REST API: /health, /v1/tools, /v1/call; MCP: /mcp)",
+        host,
+        port
+    );
     if auth_token.is_some() {
-        tracing::info!("MCP bearer authentication enabled");
+        tracing::info!("HTTP bearer authentication enabled");
     }
 
     let mut state = BrowserState::with_file_access(proxy, user_agent, stealth, allow_file_access);
@@ -315,10 +556,10 @@ pub async fn run(
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
                 let Ok(permit) = connection_slots.clone().try_acquire_owned() else {
-                    tracing::warn!("refusing MCP connection: connection limit reached");
+                    tracing::warn!("refusing HTTP connection: connection limit reached");
                     continue;
                 };
-                tracing::debug!("MCP HTTP connection from {}", peer);
+                tracing::debug!("HTTP connection from {}", peer);
                 let request_tx = request_tx.clone();
                 let allowed_origins = allowed_origins.clone();
                 let auth_token = auth_token.clone();
@@ -336,9 +577,28 @@ pub async fn run(
                 });
             }
             Some(request) = request_rx.recv() => {
-                let response = process_body(&request.body, &mut state).await;
-                let _ = request.reply.send(response);
-                runtime_pump_armed = state.has_active_page_runtime();
+                let (status, response) = match request.op {
+                    PendingOp::Mcp(body) => {
+                        let resp = process_body(&body, &mut state).await;
+                        runtime_pump_armed = state.has_active_page_runtime();
+                        (200, resp)
+                    }
+                    PendingOp::Health => (200, state.health_snapshot()),
+                    PendingOp::ToolsList => {
+                        let tools = tools_catalog();
+                        (200, json!({
+                            "ok": true,
+                            "count": tools.len(),
+                            "tools": tools,
+                        }))
+                    }
+                    PendingOp::RestTool { tool, args } => {
+                        let res = call_tool_rest(&tool, &args, &mut state).await;
+                        runtime_pump_armed = state.has_active_page_runtime();
+                        res
+                    }
+                };
+                let _ = request.reply.send((status, response));
             }
             // Disabled select branches still construct their futures; do not create a page there.
             pump_result = async { state.page_mut().run_autonomous_event_loop_turn().await }, if runtime_pump_armed => {
@@ -350,12 +610,34 @@ pub async fn run(
                     Ok(reached_idle) => runtime_pump_armed = !reached_idle,
                     Err(error) => {
                         runtime_pump_armed = false;
-                        tracing::warn!("MCP page task failed: {error}");
+                        tracing::warn!("HTTP page task failed: {error}");
                     }
                 }
             }
         }
     }
+}
+
+async fn send_op(request_tx: &mpsc::Sender<PendingRequest>, op: PendingOp) -> Result<(u16, Value)> {
+    let (reply, response) = oneshot::channel();
+    request_tx
+        .send(PendingRequest { op, reply })
+        .await
+        .map_err(|_| anyhow::anyhow!("Inbrowse dispatcher stopped"))?;
+    response
+        .await
+        .map_err(|_| anyhow::anyhow!("Inbrowse dispatcher dropped response"))
+}
+
+fn parse_rest_json_object(bytes: &[u8]) -> std::result::Result<Value, &'static str> {
+    if bytes.is_empty() {
+        return Ok(json!({}));
+    }
+    let val: Value = serde_json::from_slice(bytes).map_err(|_| "invalid JSON body")?;
+    if !val.is_object() {
+        return Err("request body must be a JSON object");
+    }
+    Ok(val)
 }
 
 async fn handle_connection(
@@ -387,20 +669,25 @@ async fn handle_connection(
             origin,
             authorized,
             content_type_is_json,
+            content_length,
             body,
         } = request;
 
-        // ── routing ──────────────────────────────────────────────────────────
-        if path != "/mcp" {
-            respond(&mut writer, 404, b"{\"error\":\"not found\"}").await?;
-            break;
-        }
+        let (route_path, query) = split_path_query(&path);
 
-        // Origin gate: when INBROWSE_MCP_ALLOWED_ORIGINS is configured, a browser
-        // request from a non-listed origin is refused before it can drive the
-        // browser session (mitigates a malicious local web page issuing
-        // cross-origin POSTs to the loopback MCP port). The permissive default
-        // and no-Origin native clients are unaffected.
+        // ── routing ──────────────────────────────────────────────────────────
+        let Some(route) = match_route(&method, route_path) else {
+            if path_exists_any_method(route_path) {
+                respond(&mut writer, 405, b"{\"error\":\"method not allowed\"}").await?;
+            } else {
+                respond(&mut writer, 404, b"{\"error\":\"not found\"}").await?;
+            }
+            break;
+        };
+
+        // Origin gate: when INBROWSE_API_ALLOWED_ORIGINS /
+        // INBROWSE_MCP_ALLOWED_ORIGINS is configured, a browser request from a
+        // non-listed origin is refused before it can drive the browser session.
         if !origin_allowed(origin.as_deref(), allowed_origins) {
             respond(&mut writer, 403, b"{\"error\":\"origin not allowed\"}").await?;
             break;
@@ -411,97 +698,245 @@ async fn handle_connection(
         }
         let cors = cors_header(origin.as_deref(), allowed_origins);
 
-        match method.as_str() {
-            "OPTIONS" => {
-                // mcp-protocol-version is part of the MCP spec, Authorization /
-                // X-API-Key are common for hosted deployments. Without these
-                // listed the browser preflight check fails and blocks the actual
-                // request.
-                let hdr = format!(
-                    "HTTP/1.1 204 No Content\r\n\
-                    {cors}\
-                    Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                    Access-Control-Allow-Headers: Content-Type, Authorization, mcp-protocol-version\r\n\
-                    Access-Control-Max-Age: 86400\r\n\
-                    \r\n"
-                );
-                writer.write_all(hdr.as_bytes()).await?;
+        if method == "OPTIONS" {
+            let conn = if keep_alive { "keep-alive" } else { "close" };
+            let hdr = format!(
+                "HTTP/1.1 204 No Content\r\n\
+                {cors}\
+                Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+                Access-Control-Allow-Headers: Content-Type, Authorization, mcp-protocol-version\r\n\
+                Access-Control-Max-Age: 86400\r\n\
+                Connection: {conn}\r\n\
+                \r\n"
+            );
+            writer.write_all(hdr.as_bytes()).await?;
+            if !keep_alive {
+                break;
             }
+            continue;
+        }
 
-            "GET" if accept_sse => {
-                // SSE stream: hold open and send periodic keep-alive comments.
-                // Connections are served sequentially (the browser session is
-                // `!Send`), so holding this infinite keep-alive loop inline would
-                // never return to the accept loop and would wedge every later
-                // request. The keep-alive touches no browser state and the write
-                // half is `Send + 'static`, so detach the ping loop onto its own
-                // task and return — the accept loop stays free while the stream
-                // lives on independently.
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\n\
-                    Content-Type: text/event-stream\r\n\
-                    Cache-Control: no-cache\r\n\
-                    Connection: keep-alive\r\n\
-                    {cors}\
-                    \r\n"
-                );
-                writer.write_all(hdr.as_bytes()).await?;
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
-                        if writer.write_all(b": ping\n\n").await.is_err() {
-                            break;
+        // Reject unsupported transfer framing or malformed/oversized Content-Length
+        // before dispatching any route, and close the socket to avoid stream desync.
+        match &body {
+            RequestBody::UnsupportedTransferEncoding => {
+                respond(
+                    &mut writer,
+                    501,
+                    b"{\"error\":\"Transfer-Encoding is not supported; send Content-Length\"}",
+                )
+                .await?;
+                break;
+            }
+            RequestBody::InvalidLength => {
+                respond(&mut writer, 400, b"{\"error\":\"invalid Content-Length\"}").await?;
+                break;
+            }
+            RequestBody::TooLarge => {
+                respond(&mut writer, 413, b"{\"error\":\"payload too large\"}").await?;
+                break;
+            }
+            _ => {}
+        }
+
+        match route {
+            Route::Mcp => match method.as_str() {
+                "GET" if accept_sse => {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                        Content-Type: text/event-stream\r\n\
+                        Cache-Control: no-cache\r\n\
+                        Connection: keep-alive\r\n\
+                        {cors}\
+                        \r\n"
+                    );
+                    writer.write_all(hdr.as_bytes()).await?;
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
+                            if writer.write_all(b": ping\n\n").await.is_err() {
+                                break;
+                            }
+                            let _ = writer.flush().await;
                         }
-                        let _ = writer.flush().await;
-                    }
-                });
-                return Ok(());
-            }
-
-            "POST" => {
-                if !content_type_is_json {
-                    respond(
-                        &mut writer,
-                        415,
-                        b"{\"error\":\"Content-Type must be application/json\"}",
-                    )
-                    .await?;
-                    break;
+                    });
+                    return Ok(());
                 }
-                let body = match body {
-                    RequestBody::MissingLength => {
-                        respond(&mut writer, 400, b"{\"error\":\"missing Content-Length\"}")
-                            .await?;
+                "POST" => {
+                    if !content_type_is_json {
+                        respond(
+                            &mut writer,
+                            415,
+                            b"{\"error\":\"Content-Type must be application/json\"}",
+                        )
+                        .await?;
                         break;
                     }
+                    let body = match body {
+                        RequestBody::MissingLength => {
+                            respond(&mut writer, 400, b"{\"error\":\"missing Content-Length\"}")
+                                .await?;
+                            break;
+                        }
+                        RequestBody::TooLarge => {
+                            respond(&mut writer, 413, b"{\"error\":\"payload too large\"}").await?;
+                            break;
+                        }
+                        RequestBody::Read(body) => body,
+                        RequestBody::InvalidLength
+                        | RequestBody::UnsupportedTransferEncoding
+                        | RequestBody::NotRead => {
+                            unreachable!("valid MCP POST body was not read")
+                        }
+                    };
+
+                    let (status, response) = send_op(&request_tx, PendingOp::Mcp(body)).await?;
+                    let bytes = serde_json::to_vec(&response)?;
+                    respond_json_status(&mut writer, status, &bytes, &cors, keep_alive).await?;
+                }
+                _ => {
+                    respond(&mut writer, 405, b"{\"error\":\"method not allowed\"}").await?;
+                    break;
+                }
+            },
+
+            Route::Health => {
+                if method != "GET" {
+                    respond(&mut writer, 405, b"{\"error\":\"method not allowed\"}").await?;
+                    break;
+                }
+                let (status, response) = send_op(&request_tx, PendingOp::Health).await?;
+                let bytes = serde_json::to_vec(&response)?;
+                respond_json_status(&mut writer, status, &bytes, &cors, keep_alive).await?;
+            }
+
+            Route::ToolsList => {
+                if method != "GET" {
+                    respond(&mut writer, 405, b"{\"error\":\"method not allowed\"}").await?;
+                    break;
+                }
+                let (status, response) = send_op(&request_tx, PendingOp::ToolsList).await?;
+                let bytes = serde_json::to_vec(&response)?;
+                respond_json_status(&mut writer, status, &bytes, &cors, keep_alive).await?;
+            }
+
+            Route::GenericCall => {
+                if method != "POST" {
+                    respond(&mut writer, 405, b"{\"error\":\"method not allowed\"}").await?;
+                    break;
+                }
+                let raw_body = match body {
                     RequestBody::TooLarge => {
                         respond(&mut writer, 413, b"{\"error\":\"payload too large\"}").await?;
                         break;
                     }
-                    RequestBody::Read(body) => body,
-                    RequestBody::NotRead => unreachable!("valid MCP POST body was not read"),
+                    RequestBody::Read(bytes) => bytes,
+                    RequestBody::NotRead if content_length.unwrap_or(0) > 0 => {
+                        respond(
+                            &mut writer,
+                            415,
+                            b"{\"error\":\"Content-Type must be application/json\"}",
+                        )
+                        .await?;
+                        break;
+                    }
+                    RequestBody::MissingLength
+                    | RequestBody::InvalidLength
+                    | RequestBody::UnsupportedTransferEncoding
+                    | RequestBody::NotRead => Vec::new(),
                 };
-
-                let (reply, response) = oneshot::channel();
-                request_tx
-                    .send(PendingRequest { body, reply })
-                    .await
-                    .map_err(|_| anyhow::anyhow!("MCP dispatcher stopped"))?;
-                let response = response
-                    .await
-                    .map_err(|_| anyhow::anyhow!("MCP dispatcher dropped response"))?;
-                let bytes = serde_json::to_vec(&response)?;
-                respond_json(&mut writer, &bytes, &cors).await?;
-
-                if !keep_alive {
+                let parsed = match parse_rest_json_object(&raw_body) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let err = serde_json::to_vec(&json!({"ok": false, "error": msg}))?;
+                        respond_json_status(&mut writer, 400, &err, &cors, false).await?;
+                        break;
+                    }
+                };
+                let Some(tool_name) = parsed
+                    .get("tool")
+                    .or_else(|| parsed.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    let err = serde_json::to_vec(
+                        &json!({"ok": false, "error": "missing required string field 'tool'"}),
+                    )?;
+                    respond_json_status(&mut writer, 400, &err, &cors, false).await?;
                     break;
-                }
+                };
+                let args = parsed
+                    .get("arguments")
+                    .or_else(|| parsed.get("args"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let (status, response) = send_op(
+                    &request_tx,
+                    PendingOp::RestTool {
+                        tool: tool_name.to_string(),
+                        args,
+                    },
+                )
+                .await?;
+                let bytes = serde_json::to_vec(&response)?;
+                respond_json_status(&mut writer, status, &bytes, &cors, keep_alive).await?;
             }
 
-            _ => {
-                respond(&mut writer, 405, b"{\"error\":\"method not allowed\"}").await?;
-                break;
+            Route::ToolCall(tool_name) => {
+                let args = match method.as_str() {
+                    "GET" | "DELETE" => query_to_json_args(query),
+                    "POST" => {
+                        let raw_body = match body {
+                            RequestBody::TooLarge => {
+                                respond(&mut writer, 413, b"{\"error\":\"payload too large\"}")
+                                    .await?;
+                                break;
+                            }
+                            RequestBody::Read(bytes) => bytes,
+                            RequestBody::NotRead if content_length.unwrap_or(0) > 0 => {
+                                respond(
+                                    &mut writer,
+                                    415,
+                                    b"{\"error\":\"Content-Type must be application/json\"}",
+                                )
+                                .await?;
+                                break;
+                            }
+                            RequestBody::MissingLength
+                            | RequestBody::InvalidLength
+                            | RequestBody::UnsupportedTransferEncoding
+                            | RequestBody::NotRead => Vec::new(),
+                        };
+                        match parse_rest_json_object(&raw_body) {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                let err = serde_json::to_vec(&json!({"ok": false, "error": msg}))?;
+                                respond_json_status(&mut writer, 400, &err, &cors, false).await?;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        respond(&mut writer, 405, b"{\"error\":\"method not allowed\"}").await?;
+                        break;
+                    }
+                };
+                let (status, response) = send_op(
+                    &request_tx,
+                    PendingOp::RestTool {
+                        tool: tool_name.to_string(),
+                        args,
+                    },
+                )
+                .await?;
+                let bytes = serde_json::to_vec(&response)?;
+                respond_json_status(&mut writer, status, &bytes, &cors, keep_alive).await?;
             }
+        }
+
+        if !keep_alive {
+            break;
         }
     }
 
@@ -556,17 +991,38 @@ async fn process_one(msg: &Value, state: &mut BrowserState) -> Option<Value> {
     Some(serde_json::to_value(resp).unwrap())
 }
 
-async fn respond_json(
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        _ => "OK",
+    }
+}
+
+async fn respond_json_status(
     writer: &mut (impl AsyncWriteExt + Unpin),
+    status: u16,
     body: &[u8],
     cors: &str,
+    keep_alive: bool,
 ) -> Result<()> {
+    let status_text = status_reason(status);
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\n\
+        "HTTP/1.1 {status} {status_text}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          {cors}\
-         Connection: keep-alive\r\n\
+         Connection: {conn}\r\n\
          \r\n",
         body.len()
     );
@@ -581,20 +1037,12 @@ async fn respond(
     status: u16,
     body: &[u8],
 ) -> Result<()> {
-    let status_text = match status {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
-        _ => "OK",
-    };
+    let status_text = status_reason(status);
     let hdr = format!(
         "HTTP/1.1 {status} {status_text}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
+         Connection: close\r\n\
          \r\n",
         body.len()
     );
@@ -607,9 +1055,11 @@ async fn respond(
 #[cfg(test)]
 mod mcp_hardening_tests {
     use super::{
-        bearer_authorized, cors_header, origin_allowed, read_request_with_timeout, MAX_BODY_BYTES,
-        REQUEST_READ_TIMEOUT,
+        bearer_authorized, cors_header, match_route, origin_allowed, parse_rest_json_object,
+        path_exists_any_method, query_to_json_args, read_request_with_timeout, Route,
+        MAX_BODY_BYTES, REQUEST_READ_TIMEOUT,
     };
+    use serde_json::json;
     use tokio::io::{AsyncWriteExt, BufReader};
     use tokio::time::Duration;
 
@@ -654,6 +1104,74 @@ mod mcp_hardening_tests {
     fn request_read_timeout_is_generous_but_bounded() {
         assert!(REQUEST_READ_TIMEOUT >= Duration::from_secs(10));
         assert!(REQUEST_READ_TIMEOUT <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn rest_routes_resolve_cleanly() {
+        assert_eq!(match_route("POST", "/mcp"), Some(Route::Mcp));
+        assert_eq!(match_route("GET", "/health"), Some(Route::Health));
+        assert_eq!(match_route("GET", "/v1/tools"), Some(Route::ToolsList));
+        assert_eq!(match_route("POST", "/v1/call"), Some(Route::GenericCall));
+        assert_eq!(
+            match_route("POST", "/v1/tools/browser_navigate"),
+            Some(Route::ToolCall("browser_navigate"))
+        );
+        assert_eq!(
+            match_route("POST", "/v1/navigate"),
+            Some(Route::ToolCall("browser_navigate"))
+        );
+        assert_eq!(
+            match_route("GET", "/v1/tabs"),
+            Some(Route::ToolCall("browser_tab_list"))
+        );
+        assert_eq!(
+            match_route("POST", "/v1/tabs"),
+            Some(Route::ToolCall("browser_tab_new"))
+        );
+        assert_eq!(
+            match_route("DELETE", "/v1/cookies"),
+            Some(Route::ToolCall("browser_clear_cookies"))
+        );
+        assert_eq!(
+            match_route("POST", "/v1/extract"),
+            Some(Route::ToolCall("document_extract"))
+        );
+        assert_eq!(
+            match_route("POST", "/v1/social/search"),
+            Some(Route::ToolCall("social_search"))
+        );
+        assert_eq!(match_route("POST", "/v1/tools/a/b"), None);
+        assert_eq!(match_route("GET", "/v1/tools/browser_evaluate"), None);
+        assert_eq!(match_route("DELETE", "/v1/tools/browser_navigate"), None);
+        assert!(path_exists_any_method("/v1/tools/browser_evaluate"));
+        assert_eq!(match_route("GET", "/unknown"), None);
+    }
+
+    #[test]
+    fn query_string_parses_typed_args() {
+        let args = query_to_json_args(Some(
+            "max_chars=8000&internal_only=true&boilerplate=keep&url=https%3A%2F%2Fexample.com%2Fa+b",
+        ));
+        assert_eq!(
+            args,
+            json!({
+                "max_chars": 8000,
+                "internal_only": true,
+                "boilerplate": "keep",
+                "url": "https://example.com/a b"
+            })
+        );
+    }
+
+    #[test]
+    fn rest_json_object_parser_accepts_empty_and_rejects_arrays() {
+        assert_eq!(parse_rest_json_object(b"").unwrap(), json!({}));
+        assert_eq!(
+            parse_rest_json_object(br#"{"url":"https://example.com"}"#).unwrap(),
+            json!({"url": "https://example.com"})
+        );
+        assert!(parse_rest_json_object(b"[]").is_err());
+        assert!(parse_rest_json_object(b"{bad").is_err());
     }
 
     #[tokio::test]

@@ -269,6 +269,39 @@ enum Command {
         quiet: bool,
     },
 
+    /// Run the native REST HTTP API (plus MCP Streamable HTTP on `/mcp`).
+    /// Exposes `GET /health`, `GET /v1/tools`, `POST /v1/tools/{name}`,
+    /// `POST /v1/call`, and REST shorthands (`/v1/navigate`, `/v1/snapshot`,
+    /// `/v1/markdown`, `/v1/extract`, `/v1/social/search`, `/v1/ocr`, ...).
+    Api {
+        /// Recursively load additional font files before the first render.
+        #[arg(long = "font-dir", value_name = "DIR")]
+        font_dirs: Vec<std::path::PathBuf>,
+
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        #[arg(short, long, default_value_t = inbrowse_mcp::http::DEFAULT_API_PORT)]
+        port: u16,
+
+        #[arg(long)]
+        proxy: Option<String>,
+
+        #[arg(long)]
+        user_agent: Option<String>,
+
+        /// Close the browser's pages after this many seconds with no HTTP
+        /// request. The next call opens a new page with the same cookies and
+        /// storage. 0 keeps pages open until `/v1/close` or exit.
+        #[arg(long, value_name = "SECS", default_value_t = inbrowse_mcp::DEFAULT_IDLE_CLOSE.as_secs())]
+        idle_timeout: u64,
+
+        /// Let page tools open `file://` URLs. Off by default; enable only on a
+        /// trusted network. `INBROWSE_API_ALLOW_FILE_ACCESS=1` does the same.
+        #[arg(long)]
+        allow_file_access: bool,
+    },
+
     Mcp {
         /// Recursively load additional font files before the first render.
         #[arg(long = "font-dir", value_name = "DIR")]
@@ -919,6 +952,42 @@ async fn run_cli() -> anyhow::Result<()> {
                 stealth,
                 obey_robots,
                 global_user_agent.clone(),
+            )
+            .await?;
+        }
+        Some(Command::Api {
+            font_dirs,
+            host,
+            port,
+            proxy,
+            user_agent,
+            idle_timeout,
+            allow_file_access,
+        }) => {
+            let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
+            configure_font_directories(&font_dirs)?;
+            let api_proxy = merge_proxy(global_proxy.clone(), proxy);
+            let idle_close = (idle_timeout > 0).then(|| Duration::from_secs(idle_timeout));
+            let allow_file_access = allow_file_access
+                || env_flag_enabled(
+                    std::env::var("INBROWSE_API_ALLOW_FILE_ACCESS")
+                        .ok()
+                        .as_deref(),
+                );
+            if let Some(ref dir) = global_storage_dir {
+                // SAFETY: single threaded here, before the HTTP server starts.
+                unsafe {
+                    std::env::set_var("INBROWSE_STORAGE_DIR", dir);
+                }
+            }
+            inbrowse_mcp::http::run(
+                host,
+                port,
+                api_proxy,
+                user_agent,
+                stealth,
+                idle_close,
+                allow_file_access,
             )
             .await?;
         }
@@ -4149,6 +4218,24 @@ mod tests {
                 ]
             ),
             _ => panic!("expected Mcp command"),
+        }
+    }
+
+    #[test]
+    fn api_subcommand_defaults_to_loopback_9187() {
+        let args = Args::try_parse_from(["inbrowse", "api"]).expect("clap should parse api");
+        match args.command {
+            Some(Command::Api {
+                host,
+                port,
+                allow_file_access,
+                ..
+            }) => {
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 9187);
+                assert!(!allow_file_access);
+            }
+            _ => panic!("expected Api command"),
         }
     }
 
