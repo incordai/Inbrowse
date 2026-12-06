@@ -6,6 +6,19 @@ All notable changes to Inbrowse are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-05
+
+### Added
+
+- Native REST HTTP API alongside MCP via `inbrowse api` (defaults to
+  `127.0.0.1:9187`): `GET /health`, `GET /v1/tools`, `POST /v1/tools/{name}`,
+  `POST /v1/call`, and 40+ typed REST shorthands (`/v1/navigate`,
+  `/v1/snapshot`, `/v1/markdown`, `/v1/links`, `/v1/evaluate`, `/v1/tabs`,
+  `/v1/cookies`, `/v1/extract`, `/v1/social/search`, `/v1/ocr`, `/v1/media`,
+  and more), coexisting with `POST /mcp` on the same port and sharing bearer
+  token auth (`INBROWSE_API_TOKEN`), CORS allowlisting, body limits, and read
+  timeouts.
+
 ## [0.4.1] - 2026-11-13
 
 ### Added
